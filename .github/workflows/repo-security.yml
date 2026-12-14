@@ -1,0 +1,215 @@
+name: Repo Security Scan
+
+on:
+  workflow_call:
+    inputs:
+      severity:
+        description: "Comma-separated Trivy severity levels to report (e.g. CRITICAL,HIGH)"
+        required: false
+        type: string
+        default: "CRITICAL,HIGH"
+      fail-on-findings:
+        description: "Fail the workflow if Semgrep or Trivy reports findings"
+        required: false
+        type: boolean
+        default: false
+      ignore-unfixed:
+        description: "Ignore unfixed OS/library vulnerabilities in Trivy"
+        required: false
+        type: boolean
+        default: true
+      run-semgrep:
+        description: "Run Semgrep SAST scan"
+        required: false
+        type: boolean
+        default: true
+      semgrep-config:
+        description: "Semgrep ruleset config (e.g. p/default, auto)"
+        required: false
+        type: string
+        default: "p/default"
+      trivy-scanners:
+        description: "Comma-separated Trivy scanners (vuln,secret,misconfig)"
+        required: false
+        type: string
+        default: "vuln,secret,misconfig"
+
+jobs:
+  security-scan:
+    name: Security scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Prepare reports directory
+        run: mkdir -p .security-reports
+
+      - name: Semgrep SAST scan
+        if: ${{ inputs.run-semgrep }}
+        id: semgrep
+        continue-on-error: true
+        env:
+          SEMGREP_CONFIG: ${{ inputs.semgrep-config }}
+        run: |
+          set +e
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            semgrep/semgrep:latest \
+            semgrep scan \
+              --config "$SEMGREP_CONFIG" \
+              --metrics=off \
+              --json \
+              --output /src/.security-reports/semgrep.json \
+              --error \
+              /src
+          EXIT_CODE=$?
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Trivy filesystem scan (vuln, secret, misconfig)
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: ${{ inputs.trivy-scanners }}
+          severity: ${{ inputs.severity }}
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          format: table
+          output: .security-reports/trivy-fs.txt
+          exit-code: "1"
+
+      - name: Write job summary
+        if: always()
+        env:
+          RUN_SEMGREP: ${{ inputs.run-semgrep }}
+          SEMGREP_CONFIG: ${{ inputs.semgrep-config }}
+          SEMGREP_EXIT: ${{ steps.semgrep.outputs.exit_code }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+          TRIVY_SCANNERS: ${{ inputs.trivy-scanners }}
+          SEVERITY: ${{ inputs.severity }}
+          IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
+          FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          run_semgrep = os.environ.get("RUN_SEMGREP") == "true"
+          semgrep_exit = os.environ.get("SEMGREP_EXIT", "")
+          trivy_outcome = os.environ.get("TRIVY_OUTCOME", "")
+          severity = os.environ.get("SEVERITY", "")
+          scanners = os.environ.get("TRIVY_SCANNERS", "")
+          ignore_unfixed = os.environ.get("IGNORE_UNFIXED", "")
+          fail_on_findings = os.environ.get("FAIL_ON_FINDINGS") == "true"
+
+          lines = [
+              "## Security Scan Summary",
+              "",
+              f"- **Mode:** `{'blocking' if fail_on_findings else 'warning-only'}` (`fail-on-findings: {str(fail_on_findings).lower()}`)",
+              f"- **Trivy:** scanners=`{scanners}`, severity=`{severity}`, ignore-unfixed=`{ignore_unfixed}`",
+          ]
+          if run_semgrep:
+              lines.append(f"- **Semgrep:** config=`{os.environ.get('SEMGREP_CONFIG')}`")
+          lines.append("")
+
+          # Semgrep section
+          if run_semgrep:
+              lines.append("### Semgrep SAST")
+              semgrep_file = Path(".security-reports/semgrep.json")
+              if semgrep_file.exists():
+                  data = json.loads(semgrep_file.read_text(encoding="utf-8"))
+                  results = data.get("results", [])
+                  errors = data.get("errors", [])
+                  if not results:
+                      lines.append("No Semgrep findings.")
+                  else:
+                      lines.append(f"Found **{len(results)}** finding(s):")
+                      lines.append("")
+                      lines.append("| Severity | Rule | Location | Message |")
+                      lines.append("| :--- | :--- | :--- | :--- |")
+                      for item in results[:50]:
+                          sev = item.get("extra", {}).get("severity", "UNKNOWN")
+                          rule = item.get("check_id", "")
+                          path = item.get("path", "").removeprefix("/src/")
+                          start_line = item.get("start", {}).get("line", "")
+                          msg = (
+                              item.get("extra", {})
+                              .get("message", "")
+                              .replace("\n", " ")
+                              .replace("|", "\\|")
+                          )
+                          if len(msg) > 160:
+                              msg = msg[:157] + "..."
+                          lines.append(f"| `{sev}` | `{rule}` | `{path}:{start_line}` | {msg} |")
+                      if len(results) > 50:
+                          lines.append("")
+                          lines.append(f"_Showing first 50 of {len(results)} findings. Download the workflow artifact for the full JSON report._")
+                  if errors:
+                      lines.append("")
+                      lines.append(f"_Semgrep reported {len(errors)} scan warning/error(s)._")
+              else:
+                  lines.append(f"_Semgrep did not produce a JSON report (exit code: `{semgrep_exit}`)._")
+              lines.append("")
+
+          # Trivy section
+          lines.append("### Trivy Filesystem Scan")
+          trivy_file = Path(".security-reports/trivy-fs.txt")
+          if trivy_file.exists():
+              content = trivy_file.read_text(encoding="utf-8", errors="replace").strip()
+              if not content:
+                  lines.append("No Trivy findings.")
+              else:
+                  max_chars = 60000
+                  truncated = len(content) > max_chars
+                  snippet = content[:max_chars] if truncated else content
+                  lines.append("```text")
+                  lines.append(snippet)
+                  lines.append("```")
+                  if truncated:
+                      lines.append("_Output truncated in summary. Download the workflow artifact for the full report._")
+          else:
+              lines.append(f"_No Trivy report produced (step outcome: `{trivy_outcome}`)._")
+
+          with summary_path.open("a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload scan reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repo-security-reports-${{ github.run_id }}
+          path: .security-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce findings policy
+        if: always()
+        env:
+          FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+          RUN_SEMGREP: ${{ inputs.run-semgrep }}
+          SEMGREP_EXIT: ${{ steps.semgrep.outputs.exit_code }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+        run: |
+          FOUND=0
+          if [ "$RUN_SEMGREP" = "true" ] && [ "${SEMGREP_EXIT:-0}" != "0" ]; then
+            echo "::warning::Semgrep reported findings or errors (exit ${SEMGREP_EXIT})."
+            FOUND=1
+          fi
+          if [ "$TRIVY_OUTCOME" = "failure" ]; then
+            echo "::warning::Trivy reported findings matching severity ${{ inputs.severity }}."
+            FOUND=1
+          fi
+
+          if [ "$FOUND" -ne 0 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; then
+            echo "::error::Security findings detected and fail-on-findings is enabled. See job summary for details."
+            exit 1
+          fi

@@ -1,0 +1,131 @@
+name: Pre-Push Docker Image Scan
+
+on:
+  workflow_call:
+    inputs:
+      dockerfile:
+        description: "Path to the Dockerfile to build and scan"
+        required: false
+        type: string
+        default: "Dockerfile"
+      context:
+        description: "Docker build context path"
+        required: false
+        type: string
+        default: "."
+      target:
+        description: "Optional Dockerfile build stage target"
+        required: false
+        type: string
+        default: ""
+      build-args:
+        description: "Optional newline-separated KEY=VALUE Docker build args"
+        required: false
+        type: string
+        default: ""
+      severity:
+        description: "Comma-separated Trivy severity levels to report"
+        required: false
+        type: string
+        default: "CRITICAL,HIGH"
+      ignore-unfixed:
+        description: "Ignore unfixed vulnerabilities"
+        required: false
+        type: boolean
+        default: true
+      fail-on-findings:
+        description: "Fail the workflow if Trivy reports findings"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  image-scan:
+    name: Image scan (${{ inputs.dockerfile }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build local Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          build-args: ${{ inputs.build-args }}
+          load: true
+          push: false
+          tags: local-scan:ci
+
+      - name: Prepare reports directory
+        run: mkdir -p .security-reports
+
+      - name: Trivy image scan
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: local-scan:ci
+          scanners: vuln,secret
+          severity: ${{ inputs.severity }}
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          format: table
+          output: .security-reports/trivy-image.txt
+          exit-code: "1"
+
+      - name: Write job summary
+        if: always()
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          SEVERITY: ${{ inputs.severity }}
+          IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
+          FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+        run: |
+          {
+            echo "## Pre-Push Docker Image Scan"
+            echo
+            echo "- **Dockerfile:** \`${DOCKERFILE}\` (context: \`${CONTEXT}\`)"
+            echo "- **Severity:** \`${SEVERITY}\` | **Ignore unfixed:** \`${IGNORE_UNFIXED}\`"
+            echo "- **Mode:** \`$([ "$FAIL_ON_FINDINGS" = "true" ] && echo blocking || echo warning-only)\`"
+            echo
+            if [ -s .security-reports/trivy-image.txt ]; then
+              echo '```text'
+              head -c 60000 .security-reports/trivy-image.txt
+              echo
+              echo '```'
+            else
+              echo "No findings reported (step outcome: \`${TRIVY_OUTCOME}\`)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image scan report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-scan-report-${{ github.run_id }}
+          path: .security-reports/trivy-image.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce findings policy
+        if: always()
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+        run: |
+          if [ "$TRIVY_OUTCOME" = "failure" ]; then
+            if [ "$FAIL_ON_FINDINGS" = "true" ]; then
+              echo "::error::Trivy found vulnerabilities in ${DOCKERFILE} image and fail-on-findings is enabled."
+              exit 1
+            else
+              echo "::warning::Trivy found vulnerabilities in ${DOCKERFILE} image (warning-only mode)."
+            fi
+          fi
