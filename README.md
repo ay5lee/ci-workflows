@@ -59,6 +59,43 @@ jobs:
       fail-on-findings: false
 ```
 
+---
+
+### 3. Deploy Webhook (`deploy-webhook.yml`)
+
+Triggers either **Portainer** or **Dockhand** (never both) after a Docker image build/push completes.
+
+#### Usage
+
+```yaml
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: "Deploy target override"
+        type: choice
+        default: default
+        options: [default, portainer, dockhand, none]
+
+jobs:
+  deploy:
+    needs: build-and-push
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    uses: ay5lee/ci-workflows/.github/workflows/deploy-webhook.yml@v1
+    with:
+      target: ${{ (inputs.deploy_target != '' && inputs.deploy_target != 'default' && inputs.deploy_target) || vars.DEPLOY_TARGET || 'portainer' }}
+    secrets:
+      PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+      DOCKHAND_WEBHOOK_URL: ${{ secrets.DOCKHAND_WEBHOOK_URL }}
+      DOCKHAND_WEBHOOK_SECRET: ${{ secrets.DOCKHAND_WEBHOOK_SECRET }}
+```
+
+- Set Repository Variable `DEPLOY_TARGET` to `portainer` (default), `dockhand`, or `none`.
+- **Portainer:** requires secret `PORTAINER_WEBHOOK_URL`.
+- **Dockhand:** requires secret `DOCKHAND_WEBHOOK_URL` and optional `DOCKHAND_WEBHOOK_SECRET` (computes `X-Hub-Signature-256` HMAC-SHA256 when set).
+
 ## Suppressing False Positives
 
 - **Trivy:** Add a `.trivyignore` file at the root of the calling repository.

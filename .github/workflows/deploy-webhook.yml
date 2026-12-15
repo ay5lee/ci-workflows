@@ -1,0 +1,102 @@
+name: Deploy Webhook (Portainer or Dockhand)
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "Deployment target: portainer, dockhand, or none"
+        required: false
+        type: string
+        default: "portainer"
+    secrets:
+      PORTAINER_WEBHOOK_URL:
+        description: "Portainer stack webhook URL"
+        required: false
+      DOCKHAND_WEBHOOK_URL:
+        description: "Dockhand Git stack webhook URL"
+        required: false
+      DOCKHAND_WEBHOOK_SECRET:
+        description: "Optional Dockhand webhook HMAC-SHA256 signing secret (required for Dockhand >= 1.0.40)"
+        required: false
+
+jobs:
+  deploy:
+    name: Trigger deploy (${{ inputs.target || 'portainer' }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger deployment webhook
+        env:
+          TARGET: ${{ inputs.target || 'portainer' }}
+          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+          DOCKHAND_WEBHOOK_URL: ${{ secrets.DOCKHAND_WEBHOOK_URL }}
+          DOCKHAND_WEBHOOK_SECRET: ${{ secrets.DOCKHAND_WEBHOOK_SECRET }}
+        run: |
+          set -euo pipefail
+          TARGET_LOWER=$(echo "$TARGET" | tr '[:upper:]' '[:lower:]' | xargs)
+
+          case "$TARGET_LOWER" in
+            none|"")
+              echo "Deploy target is 'none'; skipping webhook trigger."
+              echo "### Deploy Webhook: skipped (\`none\`)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+
+            portainer)
+              if [ -z "$PORTAINER_WEBHOOK_URL" ]; then
+                echo "PORTAINER_WEBHOOK_URL secret not set; skipping Portainer redeploy."
+                echo "### Deploy Webhook: skipped (\`portainer\` — \`PORTAINER_WEBHOOK_URL\` not set)" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              # Never print the webhook URL (curl errors included).
+              if ! curl --fail --silent --output /dev/null --max-time 30 -X POST "$PORTAINER_WEBHOOK_URL"; then
+                echo "::error::Portainer webhook request failed."
+                exit 1
+              fi
+              echo "Portainer redeploy triggered."
+              echo "### Deploy Webhook: triggered **Portainer** ✅" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+
+            dockhand)
+              if [ -z "$DOCKHAND_WEBHOOK_URL" ]; then
+                echo "DOCKHAND_WEBHOOK_URL secret not set; skipping Dockhand redeploy."
+                echo "### Deploy Webhook: skipped (\`dockhand\` — \`DOCKHAND_WEBHOOK_URL\` not set)" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              PAYLOAD=$(jq -cn \
+                --arg ref "${GITHUB_REF}" \
+                --arg after "${GITHUB_SHA}" \
+                --arg full_name "${GITHUB_REPOSITORY}" \
+                '{ref: $ref, after: $after, repository: {full_name: $full_name}}')
+
+              if [ -n "$DOCKHAND_WEBHOOK_SECRET" ]; then
+                SIG="sha256=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$DOCKHAND_WEBHOOK_SECRET" | awk '{print $NF}')"
+                if ! curl --fail --silent --output /dev/null --max-time 30 -X POST \
+                  -H "Content-Type: application/json" \
+                  -H "X-GitHub-Event: push" \
+                  -H "X-Hub-Signature-256: ${SIG}" \
+                  --data "$PAYLOAD" \
+                  "$DOCKHAND_WEBHOOK_URL"; then
+                  echo "::error::Dockhand signed webhook request failed."
+                  exit 1
+                fi
+                echo "Dockhand signed redeploy triggered."
+                echo "### Deploy Webhook: triggered **Dockhand** (HMAC-SHA256 signed) ✅" >> "$GITHUB_STEP_SUMMARY"
+              else
+                if ! curl --fail --silent --output /dev/null --max-time 30 -X POST \
+                  -H "Content-Type: application/json" \
+                  -H "X-GitHub-Event: push" \
+                  --data "$PAYLOAD" \
+                  "$DOCKHAND_WEBHOOK_URL"; then
+                  echo "::error::Dockhand webhook request failed."
+                  exit 1
+                fi
+                echo "Dockhand redeploy triggered."
+                echo "### Deploy Webhook: triggered **Dockhand** ✅" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              ;;
+
+            *)
+              echo "::error::Unsupported deploy target '$TARGET_LOWER'. Expected 'portainer', 'dockhand', or 'none'."
+              exit 1
+              ;;
+          esac
